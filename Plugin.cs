@@ -2,6 +2,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Game.Command;
+using Dalamud.Game.Gui.NamePlate;
 using Dalamud.Hooking;
 using Dalamud.IoC;
 using Dalamud.Interface.Textures;
@@ -18,7 +19,11 @@ using MinionMirage.Localization;
 using System.Reflection;
 using CompanionSheet = Lumina.Excel.Sheets.Companion;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
+using InstanceContent = Lumina.Excel.Sheets.InstanceContent;
+using InstanceContentType = FFXIVClientStructs.FFXIV.Client.Game.InstanceContent.InstanceContentType;
 using NativeVisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
+using TerritoryIntendedUse = FFXIVClientStructs.FFXIV.Client.Enums.TerritoryIntendedUse;
+using TerritoryType = Lumina.Excel.Sheets.TerritoryType;
 
 namespace MinionMirage;
 
@@ -26,16 +31,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
 {
     public const string DisplayName = "Minion Mirage";
     private const string ConfigCommand = "/minionmirage";
+    private const int GPoseLocalPlayerIndex = 201;
     private const int CharacterBaseModelScaleOffset = 0x2A4;
+    // TransparencyDelta is private in the API 15 layout.
+    private const int CharacterBaseTransparencyDeltaOffset = 0x2A8;
     // Game 2026.08.11: SetupRaw stores ModelChara.Type here. PlayFootStepSound
     // reads this cached byte rather than re-resolving ModelCharaId.
     private const int ModelContainerCachedTypeOffset = 0x20;
-    private const uint MinionHiddenActionStatus = 1325;
 
     [PluginService] private static IObjectTable ObjectTable { get; set; } = null!;
     [PluginService] private static IFramework Framework { get; set; } = null!;
     [PluginService] private static IDataManager DataManager { get; set; } = null!;
     [PluginService] private static IClientState ClientState { get; set; } = null!;
+    [PluginService] private static INamePlateGui NamePlateGui { get; set; } = null!;
     [PluginService] private static ICondition ConditionState { get; set; } = null!;
     [PluginService] private static ITextureProvider TextureProvider { get; set; } = null!;
     [PluginService] private static IGameInteropProvider GameInteropProvider { get; set; } = null!;
@@ -52,14 +60,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly RuntimeStateReporter stateReporter;
     private readonly Hook<GetActionStatusDelegate>? getActionStatusHook;
     private readonly Hook<UseActionDelegate>? useActionHook;
+    private readonly Hook<SetDrawTransparencyDelegate>? setDrawTransparencyHook;
     private readonly ConfigWindow configWindow;
     private readonly ReleaseNotesWindow releaseNotesWindow;
     private readonly WindowSystem windowSystem = new("MinionMirage");
     private readonly CompanionTravel companionTravel = new();
+    private readonly NativeCompanionSelection nativeCompanionSelection = new();
     private AcceptedCompanionAction? acceptedCompanionAction;
     private TrackedActor? tracked;
     private FailedActorState? failedActor;
     private GPoseRepresentationState? gposeRepresentation;
+    private HiddenCompanionDraws? hiddenCompanionDraws;
+    private (CompanionNameplateTarget Target, string? NpcName)? companionNameplate;
+    private (INamePlateUpdateHandler Plate, byte[]? Name, byte[]? Title)? modifiedNameplate;
     private bool wasGPosing;
     private string gposeStatus = "outside";
     private TargetScanResult lastScan = TargetScanResult.NotStarted;
@@ -75,11 +88,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private long normalSummonIconClickCount;
     private int normalSummonLastIconClickRowId;
     private string? normalSummonLastIconClickResult;
+    private bool visibilityHookFailed;
     private bool disposed;
 
     public Configuration Configuration { get; }
 
     public Localizer Localizer { get; }
+
+    internal bool IsContextVisibilityAvailable => setDrawTransparencyHook is not null && !visibilityHookFailed;
 
     public static string DisplayVersion =>
         typeof(Plugin).Assembly
@@ -159,7 +175,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 UseActionDetour);
             getActionStatusHook = createdStatusHook;
             useActionHook = createdActionHook;
-            // Leader selection is independent of the prohibited-area experiment.
+            // Leader selection is independent of restricted-area display.
             useActionHook.Enable();
             if (Configuration.ExperimentalEnableNormalCompanionSummon)
             {
@@ -192,6 +208,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
             Log.Error(exception, "Normal Companion summon unlock hook is unavailable.");
         }
+
+        var characterBaseTable = CharacterBase.StaticVirtualTablePointer;
+        if (characterBaseTable != null)
+        {
+            try
+            {
+                setDrawTransparencyHook = GameInteropProvider.HookFromAddress<SetDrawTransparencyDelegate>(
+                    (nint)characterBaseTable->SetTransparency, SetDrawTransparencyDetour);
+                UpdateVisibilityHook();
+            }
+            catch (Exception exception)
+            {
+                setDrawTransparencyHook?.Dispose();
+                setDrawTransparencyHook = null;
+                Log.Error(exception, "Companion context visibility hook is unavailable.");
+            }
+        }
         CommandManager.AddHandler(
             ConfigCommand,
             new CommandInfo(OnConfigCommand)
@@ -217,10 +250,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
         disposed = true;
         minionFootsteps.Dispose();
         Framework.Update -= OnFrameworkUpdate;
+        SetCompanionNameplateTarget(null);
+        Volatile.Write(ref hiddenCompanionDraws, null);
+        setDrawTransparencyHook?.Dispose();
         CommandManager.RemoveHandler(ConfigCommand);
         pluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUi;
         pluginInterface.UiBuilder.Draw -= windowSystem.Draw;
         Volatile.Write(ref normalSummonUnlockEnabled, 0);
+
+        if (tracked is not null && TryResolve(tracked.Identity, out var current))
+        {
+            if (!TryRestoreTrackedAppearance(current, tracked))
+            {
+                Log.Error("Failed to restore the tracked Companion while unloading.");
+                lastError = "unload_restore_failed";
+            }
+        }
+
         if (getActionStatusHook is not null)
         {
             if (getActionStatusHook.IsEnabled)
@@ -232,15 +278,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (useActionHook.IsEnabled)
                 useActionHook.Disable();
             useActionHook.Dispose();
-        }
-
-        if (tracked is not null && TryResolve(tracked.Identity, out var current))
-        {
-            if (!TryApplyAppearance(current, tracked.Original, tracked.OriginalModelScale))
-            {
-                Log.Error("Failed to restore the tracked Companion while unloading.");
-                lastError = "unload_restore_failed";
-            }
         }
 
         SetTransition("disposed");
@@ -266,6 +303,32 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         Configuration.UseMinionFootsteps = enabled;
         SaveConfiguration();
+    }
+
+    public void SetHideMinionOwnerName(bool enabled)
+    {
+        Configuration.HideMinionOwnerName = enabled;
+        SaveConfiguration();
+    }
+
+    public void SetUseNpcNameOnMinionNameplate(bool enabled)
+    {
+        Configuration.UseNpcNameOnMinionNameplate = enabled;
+        SaveConfiguration();
+    }
+
+    public void SetShowMinionsDuringCutscenes(bool enabled)
+    {
+        Configuration.ShowMinionsDuringCutscenes = enabled;
+        SaveConfiguration();
+        UpdateVisibilityHook();
+    }
+
+    public void SetShowMinionsDuringBattleContent(bool enabled)
+    {
+        Configuration.ShowMinionsDuringBattleContent = enabled;
+        SaveConfiguration();
+        UpdateVisibilityHook();
     }
 
     public void OpenReleaseNotes() => releaseNotesWindow.IsOpen = true;
@@ -307,7 +370,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         SaveConfiguration();
     }
 
-    public void SetExperimentalEnableNormalCompanionSummon(bool enabled)
+    public void SetShowMinionsInRestrictedAreas(bool enabled)
     {
         if (Configuration.ExperimentalEnableNormalCompanionSummon == enabled)
             return;
@@ -339,10 +402,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             SetTransition(enabled
                 ? "normal_summon_unlock_enabled"
                 : "normal_summon_unlock_disabled");
-            Log.Warning(
-                "Experimental normal Companion summon unlock {State}. Status {OriginalStatus} is bypassed; rejected native actions use the local Companion transition with parameter 1. These native hooks may crash the game.",
-                enabled ? "enabled" : "disabled",
-                MinionHiddenActionStatus);
+            Log.Information("Restricted-area minion display {State}.", enabled ? "enabled" : "disabled");
         }
         catch (Exception exception)
         {
@@ -403,7 +463,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     internal bool IsCompanionUnlocked(uint companionRowId)
     {
         var uiState = UIState.Instance();
-        return uiState == null || uiState->IsCompanionUnlocked(companionRowId is 72 or 73 or 74 ? 71u : companionRowId);
+        return uiState == null || uiState->IsCompanionUnlocked(Configuration.GetCompanionActionRowId(companionRowId));
     }
 
     internal PrototypeMapping GetDisplayedMapping(PrototypeMapping sourceMapping)
@@ -532,6 +592,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
+        CompanionNameplateTarget? hiddenNameplate = null;
         try
         {
             lastScan = ScanTargets();
@@ -545,9 +606,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 UpdateGPoseRepresentation(lastScan);
                 UpdateTarget(lastScan.Candidate, lastScan.Mapping);
             }
+
+            hiddenNameplate = UpdateCompanionVisibility(lastScan.OwnedCompanion?.Actor, isGPosing);
         }
         catch (Exception exception)
         {
+            Volatile.Write(ref hiddenCompanionDraws, null);
             Log.Error(exception, "Minion Mirage update failed; stopping writes for the current actor.");
             lastError = exception.Message;
             SetTransition("update_failed");
@@ -560,6 +624,287 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             PublishRuntimeState(lastError is null ? "running" : "error");
         }
+
+        SetCompanionNameplateTarget(hiddenNameplate ?? GetCompanionNameplateTarget());
+    }
+
+    private void UpdateVisibilityHook()
+    {
+        if (setDrawTransparencyHook is not { } hook)
+            return;
+
+        var enabled = !Configuration.ShowMinionsDuringCutscenes || !Configuration.ShowMinionsDuringBattleContent;
+        if (!enabled)
+            Volatile.Write(ref hiddenCompanionDraws, null);
+
+        try
+        {
+            if (enabled && !hook.IsEnabled)
+                hook.Enable();
+            else if (!enabled && hook.IsEnabled)
+                hook.Disable();
+
+            visibilityHookFailed = false;
+        }
+        catch (Exception exception)
+        {
+            Volatile.Write(ref hiddenCompanionDraws, null);
+            visibilityHookFailed = true;
+            Log.Error(exception, "Companion context visibility could not be applied.");
+        }
+    }
+
+    private CompanionNameplateTarget? UpdateCompanionVisibility(IGameObject? companion, bool isGPosing)
+    {
+        if (!IsContextVisibilityAvailable || setDrawTransparencyHook?.IsEnabled != true)
+            return null;
+
+        var watchingCutscene = ConditionState[ConditionFlag.WatchingCutscene]
+            || ConditionState[ConditionFlag.WatchingCutscene78];
+        var inBattleContent = !Configuration.ShowMinionsDuringBattleContent
+            && DataManager.GetExcelSheet<TerritoryType>().TryGetRow(ClientState.TerritoryType, out var territory)
+            && IsBattleContent(territory);
+        if (!Configuration.ShouldHideCompanion(watchingCutscene, inBattleContent))
+        {
+            Volatile.Write(ref hiddenCompanionDraws, null);
+            return null;
+        }
+
+        var normal = GetHiddenCompanionDraw(companion);
+        var pose = isGPosing
+            ? GetHiddenCompanionDraw(GetLocalGPoseCompanion(), isGPose: true)
+            : null;
+        var previous = hiddenCompanionDraws;
+        if (normal != previous?.Normal || pose != previous?.GPose)
+            Volatile.Write(ref hiddenCompanionDraws, new HiddenCompanionDraws(normal, pose));
+
+        return (pose ?? normal) is { } hidden
+            ? new CompanionNameplateTarget(hidden.Identity, hidden.IsGPose, false, null, HideMinion: true)
+            : null;
+    }
+
+    private static IGameObject? GetLocalGPoseCompanion()
+    {
+        if (ObjectTable[GPoseLocalPlayerIndex] is not { ObjectKind: ObjectKind.Pc, Address: not 0 } player
+            || !player.IsValid())
+            return null;
+
+        // GPose keeps its own local player and Companion attachment.
+        var companion = ((Character*)player.Address)->CompanionData.CompanionObject;
+        if (companion == null || companion->ObjectIndex <= GPoseLocalPlayerIndex)
+            return null;
+
+        var entry = ObjectTable[companion->ObjectIndex];
+        return entry is { ObjectKind: ObjectKind.Companion } && entry.Address == (nint)companion && entry.IsValid()
+            ? entry
+            : null;
+    }
+
+    private static HiddenCompanionDraw? GetHiddenCompanionDraw(IGameObject? companion, bool isGPose = false)
+    {
+        if (companion is null || companion.Address == nint.Zero || !companion.IsValid())
+            return null;
+
+        var gameObject = (GameObject*)companion.Address;
+        return new HiddenCompanionDraw(
+            ActorIdentity.From(companion), companion.Address, (nint)gameObject->GetCharacterBase(), isGPose);
+    }
+
+    private void SetDrawTransparencyDetour(DrawObject* draw, float transparency)
+    {
+        var hidden = Volatile.Read(ref hiddenCompanionDraws);
+        // Pass through the game's own opacity when the context no longer hides the actor.
+        // Its fade, render flags and DrawObject lifetime remain owned by the game.
+        if (IsHiddenCompanionDraw(hidden?.Normal, draw) || IsHiddenCompanionDraw(hidden?.GPose, draw))
+            transparency = 1f;
+
+        setDrawTransparencyHook!.Original(draw, transparency);
+    }
+
+    private static bool IsHiddenCompanionDraw(HiddenCompanionDraw? target, DrawObject* draw)
+    {
+        if (target is not { } hidden || hidden.DrawAddress != (nint)draw)
+            return false;
+
+        return TryResolveHiddenCompanion(hidden.Identity, hidden.IsGPose, out var actor)
+            && actor.Address == hidden.ActorAddress
+            && ((GameObject*)actor.Address)->GetCharacterBase() == (CharacterBase*)draw;
+    }
+
+    private static bool TryResolveHiddenCompanion(ActorIdentity identity, bool isGPose, out IGameObject actor)
+    {
+        if (!isGPose)
+            return TryResolve(identity, out actor, requireMapping: false);
+
+        if (ClientState.IsGPosing && GetLocalGPoseCompanion() is { } companion && identity.Matches(companion))
+        {
+            actor = companion;
+            return true;
+        }
+
+        actor = null!;
+        return false;
+    }
+
+    private static bool IsBattleContent(TerritoryType territory)
+    {
+        var use = (TerritoryIntendedUse)territory.TerritoryIntendedUse.RowId;
+        // Some non-combat instances, including mahjong, also use Dungeon territories.
+        if (use == TerritoryIntendedUse.Dungeon)
+            return territory.ContentFinderCondition.TryGetValue(out var duty)
+                && duty.Content.TryGetValue<InstanceContent>(out var instance)
+                && (InstanceContentType)instance.InstanceContentType.RowId is
+                    InstanceContentType.Dungeon or InstanceContentType.GuildOrder or InstanceContentType.Trial;
+
+        return use is TerritoryIntendedUse.Trial or TerritoryIntendedUse.Raid1 or TerritoryIntendedUse.Raid2
+            or TerritoryIntendedUse.AllianceRaid or TerritoryIntendedUse.ChaoticRaid
+            or TerritoryIntendedUse.Frontline or TerritoryIntendedUse.RivalWings
+            or TerritoryIntendedUse.CrystallineConflict or TerritoryIntendedUse.CrystallineConflictCustomMatch
+            or TerritoryIntendedUse.DeepDungeon or TerritoryIntendedUse.VariantDungeon
+            or TerritoryIntendedUse.CriterionDungeon or TerritoryIntendedUse.CriterionDungeonSavage
+            or TerritoryIntendedUse.PreEwOverworldQuestBattle or TerritoryIntendedUse.SoloDuty
+            or TerritoryIntendedUse.HallOfTheNovice or TerritoryIntendedUse.MaskedCarnival
+            or TerritoryIntendedUse.TreasureMapInstance or TerritoryIntendedUse.Eureka or TerritoryIntendedUse.Bozja
+            or TerritoryIntendedUse.DelubrumReginae or TerritoryIntendedUse.DelubrumReginaeSavage
+            or TerritoryIntendedUse.OccultCrescent or TerritoryIntendedUse.CrucibleOfTheUnbroken;
+    }
+
+    private CompanionNameplateTarget? GetCompanionNameplateTarget()
+    {
+        var hideOwner = Configuration.HideMinionOwnerName;
+        var useNpcName = Configuration.UseNpcNameOnMinionNameplate;
+        if (!hideOwner && !useNpcName)
+            return null;
+
+        if (ClientState.IsGPosing)
+        {
+            return gposeRepresentation is { Stage: ApplyStage.Redrawn } pose
+                ? new CompanionNameplateTarget(pose.Identity, true, hideOwner, useNpcName ? pose.TargetKey : null)
+                : null;
+        }
+
+        return tracked is { Stage: ApplyStage.Redrawn } normal
+            ? new CompanionNameplateTarget(
+                normal.Identity,
+                false,
+                hideOwner,
+                useNpcName ? PrototypeContract.GetTargetKey(normal.Mapping) : null)
+            : null;
+    }
+
+    private void SetCompanionNameplateTarget(CompanionNameplateTarget? target)
+    {
+        if (companionNameplate?.Target == target)
+            return;
+
+        if (target is not { } current)
+        {
+            NamePlateGui.OnNamePlateUpdate -= ApplyCompanionNameplate;
+            NamePlateGui.OnPostNamePlateUpdate -= RestoreCompanionNameplate;
+            companionNameplate = null;
+        }
+        else
+        {
+            var npcName = current.NpcTarget is { } key ? ResolveNameplateNpcName(key) : null;
+            if (companionNameplate is null)
+            {
+                NamePlateGui.OnNamePlateUpdate += ApplyCompanionNameplate;
+                NamePlateGui.OnPostNamePlateUpdate += RestoreCompanionNameplate;
+            }
+
+            companionNameplate = (current, npcName);
+        }
+
+        NamePlateGui.RequestRedraw();
+    }
+
+    private static string? ResolveNameplateNpcName(PrototypeTargetKey key)
+    {
+        if (!PrototypeContract.TryGetTargetCandidate(key.SourceCompanionRowId, key.TargetRowId, out var mapping))
+            return null;
+
+        var language = ClientState.ClientLanguage;
+        var nameRowId = mapping.TargetNameRowId ?? mapping.TargetRowId;
+        var name = mapping.TargetKind switch
+        {
+            PrototypeTargetKind.EventNpc when DataManager.GetExcelSheet<Lumina.Excel.Sheets.ENpcResident>(language)
+                .TryGetRow(nameRowId, out var resident) => resident.Singular.ExtractText(),
+            PrototypeTargetKind.BattleNpc when DataManager.GetExcelSheet<Lumina.Excel.Sheets.BNpcName>(language)
+                .TryGetRow(nameRowId, out var battleName) => battleName.Singular.ExtractText(),
+            _ => null,
+        };
+        return string.IsNullOrEmpty(name) ? null : name;
+    }
+
+    private void ApplyCompanionNameplate(INamePlateUpdateContext context, IReadOnlyList<INamePlateUpdateHandler> plates)
+    {
+        if (companionNameplate is not { } nameplate)
+            return;
+
+        var (target, npcName) = nameplate;
+        foreach (var plate in plates)
+        {
+            if (plate.GameObjectId != target.Identity.GameObjectId)
+                continue;
+
+            var resolved = target.HideMinion
+                ? TryResolveHiddenCompanion(target.Identity, target.IsGPose, out var actor)
+                : target.IsGPose
+                    ? TryResolveGPoseRepresentation(target.Identity, out actor)
+                    : TryResolve(target.Identity, out actor);
+            if (!resolved || plate.GameObject?.Address != actor.Address)
+                continue;
+
+            byte[]? originalName = null;
+            if (target.HideMinion)
+            {
+                originalName = CopyNameplateField(plate.GetFieldAsSpan(NamePlateStringField.Name));
+                plate.RemoveName();
+            }
+            else if (npcName is not null)
+            {
+                originalName = CopyNameplateField(plate.GetFieldAsSpan(NamePlateStringField.Name));
+                plate.SetField(NamePlateStringField.Name, npcName);
+            }
+
+            byte[]? originalTitle = null;
+            if (target.HideOwner || target.HideMinion)
+            {
+                // The Companion owner line is built from the title string.
+                var title = plate.GetFieldAsSpan(NamePlateStringField.Title);
+                if (!title.IsEmpty)
+                {
+                    originalTitle = CopyNameplateField(title);
+                    plate.RemoveTitle();
+                }
+            }
+
+            if (originalName is null && originalTitle is null)
+                continue;
+
+            modifiedNameplate = (plate, originalName, originalTitle);
+            return;
+        }
+    }
+
+    private static byte[] CopyNameplateField(ReadOnlySpan<byte> text)
+    {
+        var copy = new byte[text.Length + 1];
+        text.CopyTo(copy);
+        return copy;
+    }
+
+    private void RestoreCompanionNameplate(INamePlateUpdateContext context, IReadOnlyList<INamePlateUpdateHandler> plates)
+    {
+        if (modifiedNameplate is not { } original)
+            return;
+
+        // Restore the game's input strings after the addon has drawn the nameplate.
+        modifiedNameplate = null;
+        if (original.Name is { } name)
+            original.Plate.SetField(NamePlateStringField.Name, name);
+        if (original.Title is { } title)
+            original.Plate.SetField(NamePlateStringField.Title, title);
     }
 
     private void UpdateCompanionTravel(TargetScanResult scan, bool isGPosing)
@@ -568,6 +913,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (!ClientState.IsLoggedIn || isGPosing || useActionHook?.IsEnabled != true)
         {
             companionTravel.Reset();
+            nativeCompanionSelection.Reset();
             return;
         }
 
@@ -580,6 +926,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var betweenAreas = ConditionState[ConditionFlag.BetweenAreas] || ConditionState[ConditionFlag.BetweenAreas51];
         var sceneReady = territory != 0 && gameMain->TerritoryLoadState == 2
             && localPlayer is not null && localPlayer.Address != nint.Zero && localPlayer.IsValid();
+        nativeCompanionSelection.Observe(action, territory, sceneReady && !betweenAreas, scan.HasCompanion);
+        if (scan.OwnedCompanion is { Snapshot: { DrawEnabled: true } selected }
+            && nativeCompanionSelection.IsRequestedSummon(selected.RowId)
+            && (!Configuration.IsMappingEnabled(selected.RowId)
+                || !PrototypeContract.TryGetMapping(selected.RowId, out _)))
+        {
+            nativeCompanionSelection.CompleteAcquisition(selected.RowId);
+        }
+
         var recovery = companionTravel.Observe(
             territory,
             betweenAreas,
@@ -588,6 +943,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
             scan.HasCompanion);
         if (recovery is not { } request || Volatile.Read(ref acceptedCompanionAction) is not null)
             return;
+
+        var restrictedAreaDisplay = Configuration.ExperimentalEnableNormalCompanionSummon;
+        if (!restrictedAreaDisplay && !request.WasDrawn)
+            return;
+
+        var originalStatus = restrictedAreaDisplay && request.WasDrawn
+            ? null
+            : GetOriginalCompanionActionStatus(request.RowId);
+        if (!Configuration.AllowsTravelCompanionRecovery(originalStatus, request.WasDrawn))
+        {
+            if (originalStatus == Configuration.MinionHiddenActionStatus)
+                SetTransition("travel_companion_restricted_area_disabled");
+            return;
+        }
 
         if (request.RedrawExisting && scan.OwnedCompanion is { } owned)
         {
@@ -610,6 +979,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
         character->CompanionData.SetupCompanion(unchecked((short)request.RowId), 1);
         SetTransition("travel_companion_recreation_requested");
         Log.Information("Companion recreation requested after travel. CompanionRowId={CompanionRowId}.", request.RowId);
+    }
+
+    private bool IsCompanionDisplayRestricted(uint companionRowId)
+        => !Configuration.ExperimentalEnableNormalCompanionSummon
+            && GetOriginalCompanionActionStatus(companionRowId) == Configuration.MinionHiddenActionStatus;
+
+    private uint? GetOriginalCompanionActionStatus(uint companionRowId)
+    {
+        var actionManager = ActionManager.Instance();
+        return actionManager == null || getActionStatusHook is null ? null : getActionStatusHook.Original(
+            actionManager,
+            ActionType.Companion,
+            Configuration.GetCompanionActionRowId(companionRowId),
+            0xE000_0000,
+            checkRecastActive: false,
+            checkCastingActive: false,
+            outOptExtraInfo: null);
     }
 
     private void UpdateGPoseRepresentation(TargetScanResult normalScan)
@@ -864,7 +1250,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 && !trackedMappingStillEnabled;
             if (restoreDisabledMapping
                 && TryResolve(tracked.Identity, out var oldActor)
-                && !TryApplyAppearance(oldActor, tracked.Original, tracked.OriginalModelScale))
+                && !TryRestoreTrackedAppearance(oldActor, tracked))
             {
                 Log.Error("Failed to restore the tracked Companion after its mapping was disabled.");
                 lastError = "previous_actor_restore_failed";
@@ -898,6 +1284,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 Mapping = mapping,
                 Stage = ApplyStage.Pending,
                 AppliedDrawObject = nint.Zero,
+                InitialNativeSummon = false,
             };
             lastError = null;
             SetTransition("target_selection_changed");
@@ -916,6 +1303,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         if (tracked is null)
         {
+            if (!nativeCompanionSelection.AllowsAcquisition(identity.BaseId))
+            {
+                SetTransition("normal_summon_target_pending");
+                return;
+            }
+
             if (!IsSourceModelReady(candidate, mapping))
             {
                 SetTransition("source_model_pending");
@@ -935,7 +1328,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 originalModelScale,
                 mapping,
                 ApplyStage.Pending,
-                nint.Zero);
+                nint.Zero,
+                nativeCompanionSelection.CompleteAcquisition(identity.BaseId));
             lastError = null;
             SetTransition("target_acquired");
             Log.Information(
@@ -985,6 +1379,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (!drawObjectRecreated && !appearanceDrifted)
                 return;
 
+            var character = (Character*)current.Address;
+            var characterBase = !appearanceDrifted ? gameObject->GetCharacterBase() : null;
+            if (IsRecreatedHumanAppearanceApplied(character, characterBase, desired))
+            {
+                PreserveCompanionFade(character, characterBase);
+                tracked = state with { AppliedDrawObject = currentDrawObject };
+                Log.Information(
+                    "Companion DrawObject recreated with its NPC appearance intact. CompanionRowId={CompanionRowId}, DrawObject=0x{DrawObject:X16}.",
+                    state.Mapping.SourceCompanionRowId,
+                    currentDrawObject);
+                return;
+            }
+
             tracked = state with
             {
                 Stage = ApplyStage.Pending,
@@ -1010,6 +1417,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
+        var drawEnabled = ObserveTravelCompanion((GameObject*)current.Address).DrawEnabled;
+        var ownsHiddenDraw = OwnsHiddenCompanionDraw(state);
+        if (!drawEnabled && !ownsHiddenDraw && IsCompanionDisplayRestricted(state.Identity.BaseId))
+            return;
+
         var appliedMapping = PrototypeContract.GetAppearanceMapping(state.Mapping);
         if (state.Stage == ApplyStage.Pending)
         {
@@ -1022,9 +1434,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            tracked = state with { Stage = ApplyStage.BackingWritten };
-            SetTransition("appearance_backing_written");
-            return;
+            state = state with { Stage = ApplyStage.BackingWritten };
+            tracked = state;
+            if (!state.InitialNativeSummon)
+            {
+                SetTransition("appearance_backing_written");
+                return;
+            }
         }
 
         if (state.Stage == ApplyStage.BackingWritten)
@@ -1037,9 +1453,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            tracked = state with { Stage = ApplyStage.Disabled };
-            SetTransition("appearance_disabled");
-            return;
+            state = state with
+            {
+                Stage = ApplyStage.Disabled,
+                DrawDisabledInScene = drawEnabled || ownsHiddenDraw ? companionTravel.DrawingScene : null,
+            };
+            tracked = state;
+            // Continue now when the original draw object has already been removed.
+            if (!state.InitialNativeSummon || ((GameObject*)current.Address)->DrawObject != null)
+            {
+                SetTransition("appearance_disabled");
+                return;
+            }
         }
 
         if (state.Stage == ApplyStage.Disabled)
@@ -1053,14 +1478,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            tracked = state with { Stage = ApplyStage.HiddenBackingWritten };
-            SetTransition("appearance_hidden_backing_written");
-            return;
+            if (!state.InitialNativeSummon)
+            {
+                tracked = state with { Stage = ApplyStage.HiddenBackingWritten };
+                SetTransition("appearance_hidden_backing_written");
+                return;
+            }
         }
 
-        if (state.Stage == ApplyStage.HiddenBackingWritten)
+        if (state.Stage is ApplyStage.HiddenBackingWritten or ApplyStage.Disabled)
         {
-            if (!TryEnableAppearanceDraw(current, state.Mapping.TargetModelScale))
+            if (!TryEnableAppearanceDraw(current, state.Mapping.TargetModelScale, preserveGameFade: true))
             {
                 lastError = "appearance_enable_failed";
                 SetTransition("appearance_enable_failed");
@@ -1068,14 +1496,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            tracked = state with { Stage = ApplyStage.Enabled };
-            SetTransition("appearance_enabled");
-            return;
+            state = state with { Stage = ApplyStage.Enabled, DrawDisabledInScene = null };
+            tracked = state;
+            if (!state.InitialNativeSummon)
+            {
+                SetTransition("appearance_enabled");
+                return;
+            }
         }
 
         if (state.Stage == ApplyStage.Enabled)
         {
-            var finalizeResult = TryFinalizeAppearance(current, desired, state.Mapping.TargetModelScale);
+            var finalizeResult = TryFinalizeAppearance(
+                current, desired, state.Mapping.TargetModelScale, state.InitialNativeSummon);
             if (finalizeResult == AppearanceFinalizeResult.Pending)
             {
                 SetTransition("appearance_finalize_pending");
@@ -1093,7 +1526,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            tracked = state with { Stage = ApplyStage.Verify };
+            tracked = state with { Stage = ApplyStage.Verify, InitialNativeSummon = false };
             SetTransition("appearance_verify_pending");
             return;
         }
@@ -1302,7 +1735,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             outOptExtraInfo);
         if (Volatile.Read(ref normalSummonUnlockEnabled) != 1
             || actionType != ActionType.Companion
-            || originalStatus != MinionHiddenActionStatus)
+            || originalStatus != Configuration.MinionHiddenActionStatus)
         {
             return originalStatus;
         }
@@ -1363,7 +1796,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
             comboRouteId,
             outOptAreaTargeted);
         if (isCompanionAction && originalResult)
-            Volatile.Write(ref acceptedCompanionAction, new AcceptedCompanionAction(previousCompanion));
+        {
+            // Row 71 can produce any Grand Company variant in the native path.
+            uint? nativeRequestedRow = actionId != 71 && originalStatus != Configuration.MinionHiddenActionStatus
+                ? actionId
+                : null;
+            Volatile.Write(
+                ref acceptedCompanionAction,
+                new AcceptedCompanionAction(previousCompanion, NativeRequestedRow: nativeRequestedRow));
+        }
 
         if (!unlockCompanionAction)
         {
@@ -1372,7 +1813,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         Volatile.Write(ref normalSummonLastIconClickRowId, unchecked((int)actionId));
         Interlocked.Increment(ref normalSummonIconClickCount);
-        if (originalStatus != MinionHiddenActionStatus)
+        if (originalStatus != Configuration.MinionHiddenActionStatus)
         {
             Volatile.Write(
                 ref normalSummonLastIconClickResult,
@@ -1416,11 +1857,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
         try
         {
             var character = (Character*)localPlayer.Address;
-            var activeCompanionRowId = character->CompanionData.CompanionId;
-            var requestedCompanionRowId = leaderSelection
-                ? Configuration.GetLeaderTransition(actionId, activeCompanionRowId, character->CompanionData.CompanionObject != null)
-                : activeCompanionRowId == actionId ? 0u : actionId;
             var previousCompanion = ObserveAttachedCompanion();
+            var activeCompanionRowId = previousCompanion?.RowId ?? character->CompanionData.CompanionId;
+            var requestedCompanionRowId = leaderSelection
+                ? Configuration.GetLeaderTransition(actionId, activeCompanionRowId, previousCompanion is not null)
+                : Configuration.GetLocalCompanionTransition(actionId, activeCompanionRowId, previousCompanion is not null);
             character->CompanionData.SetupCompanion(
                 unchecked((short)requestedCompanionRowId),
                 1);
@@ -1669,16 +2110,35 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return true;
     }
 
+    private bool TryRestoreTrackedAppearance(IGameObject actor, TrackedActor state)
+    {
+        var keepHidden = !ObserveTravelCompanion((GameObject*)actor.Address).DrawEnabled
+            && !OwnsHiddenCompanionDraw(state)
+            && IsCompanionDisplayRestricted(actor.BaseId);
+        return TryApplyAppearance(actor, state.Original, state.OriginalModelScale, keepHidden);
+    }
+
+    private bool OwnsHiddenCompanionDraw(TrackedActor state)
+        => state.DrawDisabledInScene is { } scene && companionTravel.DrawingScene == scene;
+
     private static bool TryApplyAppearance(
         IGameObject actor,
         AppearancePayload appearance,
-        float? modelScale)
+        float? modelScale,
+        bool keepHidden = false)
     {
         try
         {
             var gameObject = (GameObject*)actor.Address;
             if (gameObject == null || !TryWrite(actor, appearance))
                 return false;
+
+            if (keepHidden)
+            {
+                if (gameObject->DrawObject != null)
+                    gameObject->DisableDraw();
+                return true;
+            }
 
             gameObject->RenderFlags |= NativeVisibilityFlags.Model;
             gameObject->DisableDraw();
@@ -1726,7 +2186,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
-    private static bool TryEnableAppearanceDraw(IGameObject actor, float? modelScale)
+    private static bool TryEnableAppearanceDraw(IGameObject actor, float? modelScale, bool preserveGameFade = false)
     {
         try
         {
@@ -1736,6 +2196,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
             gameObject->RenderFlags &= ~NativeVisibilityFlags.Model;
             gameObject->EnableDraw();
+            if (preserveGameFade)
+                PreserveCompanionFade((Character*)actor.Address, gameObject->GetCharacterBase());
+
             PreserveModelScaleIfAvailable(actor, modelScale);
             return true;
         }
@@ -1743,6 +2206,26 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             Log.Error(exception, "Appearance draw enable failed.");
             return false;
+        }
+    }
+
+    private static void PreserveCompanionFade(Character* character, CharacterBase* characterBase)
+    {
+        if (characterBase == null)
+            return;
+
+        // A new draw object can start opaque while the game's summon/dismiss fade is active.
+        var gameTransparency = 1f - character->Alpha;
+        var drawTransparency = (float*)((byte*)characterBase + CharacterBaseTransparencyDeltaOffset);
+        if (gameTransparency > 0f && *drawTransparency < gameTransparency)
+        {
+            var previous = *drawTransparency;
+            *drawTransparency = gameTransparency;
+            Log.Information(
+                "Companion redraw inherited game fade. ObjectIndex={ObjectIndex}, DrawTransparency={Before:F3}->{After:F3}.",
+                character->ObjectIndex,
+                previous,
+                gameTransparency);
         }
     }
 
@@ -1763,7 +2246,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private static AppearanceFinalizeResult TryFinalizeAppearance(
         IGameObject actor,
         AppearancePayload appearance,
-        float? modelScale)
+        float? modelScale,
+        bool initialNativeSummon)
     {
         try
         {
@@ -1777,7 +2261,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (appearance.IsHuman && characterBase->GetModelType() != CharacterBase.ModelType.Human)
                 return AppearanceFinalizeResult.Pending;
 
-            if (appearance.IsHuman && !TryLoadHumanEquipment(character, appearance.Equipment))
+            PreserveCompanionFade(character, characterBase);
+            if (appearance.IsHuman && !TryLoadHumanEquipment(
+                    character, appearance.Equipment, initialNativeSummon ? (Human*)characterBase : null))
                 return AppearanceFinalizeResult.Failed;
 
             if (modelScale is { } requestedScale)
@@ -1819,13 +2305,46 @@ public sealed unsafe class Plugin : IDalamudPlugin
             && MathF.Abs(*(float*)((byte*)characterBase + CharacterBaseModelScaleOffset) - expectedScale) < 0.0001f;
     }
 
-    private static bool TryLoadHumanEquipment(Character* character, IReadOnlyList<ulong> equipment)
+    private static bool IsRecreatedHumanAppearanceApplied(
+        Character* character, CharacterBase* characterBase, AppearancePayload appearance)
+    {
+        // ModelChara 0 is fully described by the Human draw object's customize and equipment.
+        if (!appearance.IsHuman || appearance.ModelCharaId != 0
+            || characterBase == null || characterBase->GetModelType() != CharacterBase.ModelType.Human)
+        {
+            return false;
+        }
+
+        var human = (Human*)characterBase;
+        var drawnEquipment = human->EquipmentModels;
+        if (!appearance.Customize.AsSpan().SequenceEqual(human->Customize.Data)
+            || drawnEquipment.Length != appearance.Equipment.Length
+            || *((byte*)&character->ModelContainer + ModelContainerCachedTypeOffset) != appearance.CachedModelType
+            || (appearance.VoiceId is { } voiceId && character->Vfx.VoiceId != voiceId))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < drawnEquipment.Length; ++index)
+            if (drawnEquipment[index].Value != appearance.Equipment[index])
+                return false;
+
+        return true;
+    }
+
+    private static bool TryLoadHumanEquipment(
+        Character* character,
+        IReadOnlyList<ulong> equipment,
+        Human* drawnHuman = null)
     {
         if (character == null || equipment.Count != character->DrawData.EquipmentModelIds.Length)
             return false;
 
         for (var index = 0; index < equipment.Count; ++index)
         {
+            if (drawnHuman != null && drawnHuman->EquipmentModels[index].Value == equipment[index])
+                continue;
+
             var model = new EquipmentModelId { Value = equipment[index] };
             character->DrawData.LoadEquipment((DrawDataContainer.EquipmentSlot)index, &model, true);
         }
@@ -1833,7 +2352,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return true;
     }
 
-    private static bool TryResolve(ActorIdentity identity, out IGameObject actor)
+    private static bool TryResolve(ActorIdentity identity, out IGameObject actor, bool requireMapping = true)
     {
         var current = ObjectTable[identity.ObjectIndex];
         if (current is null
@@ -1841,7 +2360,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             || !current.IsValid()
             || current.ObjectKind != ObjectKind.Companion
             || current.BaseId != identity.BaseId
-            || !PrototypeContract.TryGetMapping(current.BaseId, out _)
+            || (requireMapping && !PrototypeContract.TryGetMapping(current.BaseId, out _))
             || current.GameObjectId != identity.GameObjectId
             || current.EntityId != identity.EntityId
             || ObjectTable.LocalPlayer is not { } localPlayer
@@ -1920,6 +2439,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             mapping.TargetModelCharaRowId,
             stage);
 
+    private delegate void SetDrawTransparencyDelegate(DrawObject* draw, float transparency);
+
     private delegate uint GetActionStatusDelegate(
         ActionManager* actionManager,
         ActionType actionType,
@@ -1974,13 +2495,30 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 && actor.BaseId == BaseId;
     }
 
+    private readonly record struct CompanionNameplateTarget(
+        ActorIdentity Identity,
+        bool IsGPose,
+        bool HideOwner,
+        PrototypeTargetKey? NpcTarget,
+        bool HideMinion = false);
+
+    private readonly record struct HiddenCompanionDraw(
+        ActorIdentity Identity,
+        nint ActorAddress,
+        nint DrawAddress,
+        bool IsGPose);
+
+    private sealed record HiddenCompanionDraws(HiddenCompanionDraw? Normal, HiddenCompanionDraw? GPose);
+
     private sealed record TrackedActor(
         ActorIdentity Identity,
         AppearancePayload Original,
         float? OriginalModelScale,
         PrototypeMapping Mapping,
         ApplyStage Stage,
-        nint AppliedDrawObject);
+        nint AppliedDrawObject,
+        bool InitialNativeSummon,
+        ulong? DrawDisabledInScene = null);
 
     private sealed record FailedActorState(
         ActorIdentity Identity,

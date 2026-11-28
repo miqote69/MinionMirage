@@ -54,7 +54,6 @@ public sealed class ConfigWindow : Window, IDisposable
         DrawSearch(activeCount);
         DrawToolbar(mappings.Length);
         DrawCategoryFilters();
-        DrawExperimentalControls();
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
@@ -105,6 +104,50 @@ public sealed class ConfigWindow : Window, IDisposable
                 ImGui.EndMenu();
             }
 
+            var hideOwnerName = plugin.Configuration.HideMinionOwnerName;
+            if (ImGui.MenuItem(
+                    $"{plugin.Localizer.Get(UiTextKey.HideMinionOwnerName)}###hide-minion-owner-name",
+                    string.Empty,
+                    hideOwnerName))
+                plugin.SetHideMinionOwnerName(!hideOwnerName);
+
+            var useNpcName = plugin.Configuration.UseNpcNameOnMinionNameplate;
+            if (ImGui.MenuItem(
+                    $"{plugin.Localizer.Get(UiTextKey.UseNpcNameOnMinionNameplate)}###use-npc-name-on-minion-nameplate",
+                    string.Empty,
+                    useNpcName))
+                plugin.SetUseNpcNameOnMinionNameplate(!useNpcName);
+
+            var showMinionsInRestrictedAreas = plugin.Configuration.ExperimentalEnableNormalCompanionSummon;
+            if (ImGui.MenuItem(
+                    $"{plugin.Localizer.Get(UiTextKey.ShowMinionsInRestrictedAreas)}###show-minions-in-restricted-areas",
+                    string.Empty,
+                    showMinionsInRestrictedAreas))
+                plugin.SetShowMinionsInRestrictedAreas(!showMinionsInRestrictedAreas);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(plugin.Localizer.Get(UiTextKey.ShowMinionsInRestrictedAreasHelp));
+
+            var showDuringCutscenes = plugin.Configuration.ShowMinionsDuringCutscenes;
+            if (ImGui.MenuItem(
+                    $"{plugin.Localizer.Get(UiTextKey.ShowMinionsDuringCutscenes)}###show-minions-during-cutscenes",
+                    string.Empty,
+                    showDuringCutscenes))
+                plugin.SetShowMinionsDuringCutscenes(!showDuringCutscenes);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(plugin.Localizer.Get(UiTextKey.MinionContextVisibilityHelp));
+
+            var showDuringBattleContent = plugin.Configuration.ShowMinionsDuringBattleContent;
+            if (ImGui.MenuItem(
+                    $"{plugin.Localizer.Get(UiTextKey.ShowMinionsDuringBattleContent)}###show-minions-during-battle-content",
+                    string.Empty,
+                    showDuringBattleContent))
+                plugin.SetShowMinionsDuringBattleContent(!showDuringBattleContent);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(plugin.Localizer.Get(UiTextKey.MinionContextVisibilityHelp));
+
+            if (!plugin.IsContextVisibilityAvailable)
+                ImGui.TextDisabled(plugin.Localizer.Get(UiTextKey.MinionContextVisibilityUnavailable));
+
             ImGui.EndMenu();
         }
 
@@ -112,37 +155,6 @@ public sealed class ConfigWindow : Window, IDisposable
             plugin.OpenReleaseNotes();
 
         ImGui.EndMenuBar();
-    }
-
-    private void DrawExperimentalControls()
-    {
-        ImGui.Spacing();
-        ImGui.TextColored(
-            new Vector4(0.94f, 0.48f, 0.24f, 1.0f),
-            plugin.Localizer.Get(UiTextKey.Experimental));
-        ImGui.Separator();
-
-        const ImGuiTableFlags flags = ImGuiTableFlags.SizingStretchProp;
-        if (ImGui.BeginTable("##experimental-normal-summon", 2, flags))
-        {
-            ImGui.TableSetupColumn("##normal-summon-label", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("##normal-summon-toggle", ImGuiTableColumnFlags.WidthFixed, 52.0f);
-            ImGui.TableNextRow();
-            ImGui.TableSetColumnIndex(0);
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted(plugin.Localizer.Get(UiTextKey.EnableMinionSummonExperiment));
-
-            ImGui.TableSetColumnIndex(1);
-            var enabled = plugin.Configuration.ExperimentalEnableNormalCompanionSummon;
-            if (DrawToggle("##normal-summon-enabled", ref enabled, new Vector4(0.94f, 0.48f, 0.24f, 1.0f)))
-                plugin.SetExperimentalEnableNormalCompanionSummon(enabled);
-
-            ImGui.EndTable();
-        }
-
-        ImGui.SetWindowFontScale(0.86f);
-        ImGui.TextWrapped(plugin.Localizer.Get(UiTextKey.EnableMinionSummonExperimentHelp));
-        ImGui.SetWindowFontScale(1.0f);
     }
 
     private void DrawSearch(int activeCount)

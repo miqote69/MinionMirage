@@ -11,7 +11,8 @@ internal static class PrototypeContract
         TargetName: "Khloe Aliapoh",
         IsHuman: true,
         TargetModelScale: 0.7f,
-        AppearanceCategory: PrototypeAppearanceCategory.Human);
+        AppearanceCategory: PrototypeAppearanceCategory.Human,
+        TargetNameRowId: 1012445);
 
     private static readonly PrototypeMapping RyneOptionB = new(
         SourceCompanionRowId: 332,
@@ -22,7 +23,8 @@ internal static class PrototypeContract
         TargetName: "Minfilia",
         IsHuman: true,
         TargetModelScale: 0.86f,
-        AppearanceCategory: PrototypeAppearanceCategory.Human);
+        AppearanceCategory: PrototypeAppearanceCategory.Human,
+        TargetNameRowId: 8917);
 
     private static readonly PrototypeMapping ZhloeOptionB = new(
         SourceCompanionRowId: 298,
@@ -66,7 +68,8 @@ internal static class PrototypeContract
         TargetName: "Minfilia's Soul",
         IsHuman: true,
         TargetModelScale: null,
-        AppearanceCategory: PrototypeAppearanceCategory.Human);
+        AppearanceCategory: PrototypeAppearanceCategory.Human,
+        TargetNameRowId: 10312);
 
     private static readonly PrototypeMapping AthenaOptionB = new(
         SourceCompanionRowId: 487,
@@ -112,7 +115,8 @@ internal static class PrototypeContract
             TargetName: "Y'shtola",
             IsHuman: true,
             TargetModelScale: 1.0f,
-            AppearanceCategory: PrototypeAppearanceCategory.Human),
+            AppearanceCategory: PrototypeAppearanceCategory.Human,
+            TargetNameRowId: 10570),
         new(
             SourceCompanionRowId: 232,
             SourceName: "Scathach",
@@ -122,7 +126,8 @@ internal static class PrototypeContract
             TargetName: "Scathach",
             IsHuman: false,
             TargetModelScale: 0.5f,
-            AppearanceCategory: PrototypeAppearanceCategory.Monster),
+            AppearanceCategory: PrototypeAppearanceCategory.Monster,
+            TargetNameRowId: 5515),
         new(
             SourceCompanionRowId: 218,
             SourceName: "Alisaie",
@@ -142,7 +147,8 @@ internal static class PrototypeContract
             TargetName: "Gaia",
             IsHuman: false,
             TargetModelScale: 0.84f,
-            AppearanceCategory: PrototypeAppearanceCategory.DemiHuman),
+            AppearanceCategory: PrototypeAppearanceCategory.DemiHuman,
+            TargetNameRowId: 9326),
         new(
             SourceCompanionRowId: 534,
             SourceName: "Pelupelu",
@@ -192,7 +198,8 @@ internal static class PrototypeContract
             TargetName: "2P",
             IsHuman: true,
             TargetModelScale: null,
-            AppearanceCategory: PrototypeAppearanceCategory.Human),
+            AppearanceCategory: PrototypeAppearanceCategory.Human,
+            TargetNameRowId: 9131),
         new(
             SourceCompanionRowId: 98,
             SourceName: "Minfilia",
@@ -232,7 +239,8 @@ internal static class PrototypeContract
             TargetName: "Azeyma",
             IsHuman: false,
             TargetModelScale: null,
-            AppearanceCategory: PrototypeAppearanceCategory.Monster),
+            AppearanceCategory: PrototypeAppearanceCategory.Monster,
+            TargetNameRowId: 11277),
         new(
             SourceCompanionRowId: 354,
             SourceName: "Wind-up Pixie",
@@ -536,7 +544,8 @@ internal sealed record PrototypeMapping(
     string TargetName,
     bool IsHuman,
     float? TargetModelScale,
-    PrototypeAppearanceCategory AppearanceCategory);
+    PrototypeAppearanceCategory AppearanceCategory,
+    uint? TargetNameRowId = null);
 
 internal readonly record struct PrototypeTargetKey(
     uint SourceCompanionRowId,

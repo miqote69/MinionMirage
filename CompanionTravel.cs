@@ -6,22 +6,75 @@ internal readonly record struct TravelCompanion(uint RowId, nint Address, bool D
         => other is { } actor && RowId == actor.RowId && Address == actor.Address;
 }
 
-internal sealed record AcceptedCompanionAction(TravelCompanion? Previous, uint? LocalSummonRow = null);
+internal sealed record AcceptedCompanionAction(
+    TravelCompanion? Previous,
+    uint? LocalSummonRow = null,
+    uint? NativeRequestedRow = null);
 
-internal readonly record struct CompanionTravelRecovery(uint RowId, bool RedrawExisting);
+internal sealed class NativeCompanionSelection
+{
+    private uint? requestedRow;
+    private uint requestTerritory;
+    private bool returning;
+
+    internal void Observe(AcceptedCompanionAction? action, uint territory, bool sceneReady, bool hasCompanion)
+    {
+        if (!sceneReady)
+        {
+            Reset();
+            return;
+        }
+
+        if (action is not null)
+        {
+            requestedRow = action.NativeRequestedRow;
+            requestTerritory = territory;
+            returning = requestedRow is { } row && action.Previous?.RowId == row;
+        }
+
+        if (requestedRow is not null && (requestTerritory != territory || (returning && !hasCompanion)))
+            Reset();
+    }
+
+    internal bool IsRequestedSummon(uint rowId) => !returning && requestedRow == rowId;
+
+    internal bool AllowsAcquisition(uint rowId) => requestedRow is null || requestedRow == rowId;
+
+    internal bool CompleteAcquisition(uint rowId)
+    {
+        if (requestedRow != rowId)
+            return false;
+
+        var initialSummon = !returning;
+        Reset();
+        return initialSummon;
+    }
+
+    internal void Reset()
+    {
+        requestedRow = null;
+        requestTerritory = 0;
+        returning = false;
+    }
+}
+
+internal readonly record struct CompanionTravelRecovery(uint RowId, bool RedrawExisting, bool WasDrawn = true);
 
 internal sealed class CompanionTravel
 {
     private uint territory;
     private bool traveling;
-    private uint? visibleRow;
-    private uint? departureRow;
+    private ulong sceneRevision;
+    private TravelCompanion? activeCompanion;
+    private TravelCompanion? departureCompanion;
     private TravelCompanion? outgoing;
+
+    internal ulong? DrawingScene => traveling || territory == 0 ? null : sceneRevision;
 
     internal void CancelForAction(AcceptedCompanionAction action)
     {
-        departureRow = null;
-        visibleRow = null;
+        departureCompanion = null;
+        activeCompanion = null;
         outgoing = action.Previous?.RowId == action.LocalSummonRow ? null : action.Previous;
     }
 
@@ -38,8 +91,9 @@ internal sealed class CompanionTravel
 
         if (!traveling && (betweenAreas || changedTerritory))
         {
-            departureRow = visibleRow;
+            departureCompanion = activeCompanion;
             traveling = true;
+            sceneRevision++;
         }
 
         if (betweenAreas || !sceneReady)
@@ -48,31 +102,34 @@ internal sealed class CompanionTravel
         if (outgoing is { } previous && !previous.IsSameActor(companion))
             outgoing = null;
 
-        visibleRow = companion is { DrawEnabled: true, RowId: > 0 } visible && outgoing is null
-            ? visible.RowId
+        activeCompanion = companion is { RowId: > 0 } active && outgoing is null
+            ? active
             : null;
 
         if (!traveling)
             return null;
 
         traveling = false;
-        var row = departureRow;
-        departureRow = null;
-        if (row is not { } rowId)
+        var departed = departureCompanion;
+        departureCompanion = null;
+        if (departed is not { } previousCompanion)
             return null;
 
-        if (companion is { DrawEnabled: false } current && current.RowId == rowId)
-            return new CompanionTravelRecovery(rowId, RedrawExisting: true);
+        if (companion is { DrawEnabled: false } current && current.RowId == previousCompanion.RowId)
+            return new CompanionTravelRecovery(current.RowId, RedrawExisting: true, WasDrawn: previousCompanion.DrawEnabled);
 
-        return hasCompanion ? null : new CompanionTravelRecovery(rowId, RedrawExisting: false);
+        return hasCompanion ? null : new CompanionTravelRecovery(
+            previousCompanion.RowId, RedrawExisting: false, WasDrawn: previousCompanion.DrawEnabled);
     }
 
     internal void Reset()
     {
+        if (territory != 0 || traveling)
+            sceneRevision++;
         territory = 0;
         traveling = false;
-        visibleRow = null;
-        departureRow = null;
+        activeCompanion = null;
+        departureCompanion = null;
         outgoing = null;
     }
 }
