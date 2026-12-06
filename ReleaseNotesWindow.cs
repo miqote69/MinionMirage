@@ -27,7 +27,20 @@ internal sealed class ReleaseNotesWindow : Window
 
     public override void Draw()
     {
-        ImGui.TextUnformatted(Plugin.DisplayVersion);
+        ImGui.TextUnformatted("0.1.0-beta.13");
+        ImGui.Separator();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesRestrictedAreaDisplay));
+        ImGui.Spacing();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesContextVisibility));
+        ImGui.Spacing();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesNameplateSettings));
+        ImGui.Spacing();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesGPoseGaze));
+        ImGui.Spacing();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesSummonFade));
+        ImGui.Spacing();
+        ImGui.Spacing();
+        ImGui.TextUnformatted("0.1.0-beta.12");
         ImGui.Separator();
         ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesTravelRecovery));
         ImGui.Spacing();

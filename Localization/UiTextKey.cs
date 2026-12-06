@@ -45,4 +45,9 @@ public enum UiTextKey
     ReleaseNotesPrishe,
     ReleaseNotesTravelRecovery,
     ReleaseNotesLeader,
+    ReleaseNotesRestrictedAreaDisplay,
+    ReleaseNotesContextVisibility,
+    ReleaseNotesNameplateSettings,
+    ReleaseNotesGPoseGaze,
+    ReleaseNotesSummonFade,
 }

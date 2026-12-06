@@ -15,8 +15,11 @@ using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Client.System.String;
+using FFXIVClientStructs.FFXIV.Component.GUI;
 using MinionMirage.Localization;
 using System.Reflection;
+using System.Text;
 using CompanionSheet = Lumina.Excel.Sheets.Companion;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using InstanceContent = Lumina.Excel.Sheets.InstanceContent;
@@ -38,6 +41,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // Game 2026.08.11: SetupRaw stores ModelChara.Type here. PlayFootStepSound
     // reads this cached byte rather than re-resolving ModelCharaId.
     private const int ModelContainerCachedTypeOffset = 0x20;
+    private static readonly Lazy<nint> RemovedNameplateField = new(() => (nint)typeof(INamePlateGui).Assembly
+        .GetType("Dalamud.Game.Gui.NamePlate.NamePlateGui", throwOnError: true)!
+        .GetField("EmptyStringPointer", BindingFlags.NonPublic | BindingFlags.Static)!
+        .GetValue(null)!);
 
     [PluginService] private static IObjectTable ObjectTable { get; set; } = null!;
     [PluginService] private static IFramework Framework { get; set; } = null!;
@@ -61,6 +68,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly Hook<GetActionStatusDelegate>? getActionStatusHook;
     private readonly Hook<UseActionDelegate>? useActionHook;
     private readonly Hook<SetDrawTransparencyDelegate>? setDrawTransparencyHook;
+    private readonly GPoseCameraGaze? gposeCameraGaze;
     private readonly ConfigWindow configWindow;
     private readonly ReleaseNotesWindow releaseNotesWindow;
     private readonly WindowSystem windowSystem = new("MinionMirage");
@@ -71,7 +79,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private FailedActorState? failedActor;
     private GPoseRepresentationState? gposeRepresentation;
     private HiddenCompanionDraws? hiddenCompanionDraws;
-    private (CompanionNameplateTarget Target, string? NpcName)? companionNameplate;
+    private (CompanionNameplateTarget Target, byte[]? NpcName)? companionNameplate;
     private (INamePlateUpdateHandler Plate, byte[]? Name, byte[]? Title)? modifiedNameplate;
     private bool wasGPosing;
     private string gposeStatus = "outside";
@@ -225,6 +233,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 Log.Error(exception, "Companion context visibility hook is unavailable.");
             }
         }
+        gposeCameraGaze = GPoseCameraGaze.Create(SigScanner, Log);
         CommandManager.AddHandler(
             ConfigCommand,
             new CommandInfo(OnConfigCommand)
@@ -250,6 +259,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         disposed = true;
         minionFootsteps.Dispose();
         Framework.Update -= OnFrameworkUpdate;
+        gposeCameraGaze?.End(ClientState.IsGPosing ? (Character*)(GetLocalGPoseCompanion()?.Address ?? 0) : null);
         SetCompanionNameplateTarget(null);
         Volatile.Write(ref hiddenCompanionDraws, null);
         setDrawTransparencyHook?.Dispose();
@@ -600,7 +610,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var isGPosing = ClientState.IsGPosing;
             UpdateCompanionTravel(lastScan, isGPosing);
             if (isGPosing)
+            {
                 UpdateGPoseRepresentation(lastScan);
+                UpdateGPoseCameraGaze();
+            }
             else
             {
                 UpdateGPoseRepresentation(lastScan);
@@ -626,6 +639,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         SetCompanionNameplateTarget(hiddenNameplate ?? GetCompanionNameplateTarget());
+    }
+
+    private void UpdateGPoseCameraGaze()
+    {
+        if (gposeCameraGaze is null)
+            return;
+
+        var companion = GetLocalGPoseCompanion();
+        var character = (Character*)(companion?.Address ?? 0);
+        var appearanceReady = companion is not null
+            && gposeRepresentation is { Stage: ApplyStage.Redrawn } pose
+            && pose.Identity.Matches(companion)
+            && pose.AppliedDrawObject == (nint)character->DrawObject;
+        gposeCameraGaze.Update(character, appearanceReady);
     }
 
     private void UpdateVisibilityHook()
@@ -812,7 +839,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 NamePlateGui.OnPostNamePlateUpdate += RestoreCompanionNameplate;
             }
 
-            companionNameplate = (current, npcName);
+            companionNameplate = (current, npcName is null ? null : Encoding.UTF8.GetBytes(npcName + '\0'));
         }
 
         NamePlateGui.RequestRedraw();
@@ -855,34 +882,25 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (!resolved || plate.GameObject?.Address != actor.Address)
                 continue;
 
-            byte[]? originalName = null;
-            if (target.HideMinion)
-            {
-                originalName = CopyNameplateField(plate.GetFieldAsSpan(NamePlateStringField.Name));
-                plate.RemoveName();
-            }
-            else if (npcName is not null)
-            {
-                originalName = CopyNameplateField(plate.GetFieldAsSpan(NamePlateStringField.Name));
-                plate.SetField(NamePlateStringField.Name, npcName);
-            }
-
-            byte[]? originalTitle = null;
-            if (target.HideOwner || target.HideMinion)
-            {
-                // The Companion owner line is built from the title string.
-                var title = plate.GetFieldAsSpan(NamePlateStringField.Title);
-                if (!title.IsEmpty)
-                {
-                    originalTitle = CopyNameplateField(title);
-                    plate.RemoveTitle();
-                }
-            }
+            var originalName = target.HideMinion || npcName is not null
+                ? CopyNameplateField(plate.GetFieldAsSpan(NamePlateStringField.Name))
+                : null;
+            // The Companion owner line is built from the title string.
+            var title = target.HideOwner || target.HideMinion
+                ? plate.GetFieldAsSpan(NamePlateStringField.Title)
+                : default;
+            var originalTitle = title.IsEmpty ? null : CopyNameplateField(title);
 
             if (originalName is null && originalTitle is null)
                 continue;
 
             modifiedNameplate = (plate, originalName, originalTitle);
+            if (target.HideMinion)
+                RemoveNameplateField(context, plate, NamePlateStringField.Name);
+            else if (npcName is not null)
+                SetNameplateField(context, plate, NamePlateStringField.Name, npcName);
+            if (originalTitle is not null)
+                RemoveNameplateField(context, plate, NamePlateStringField.Title);
             return;
         }
     }
@@ -894,6 +912,36 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return copy;
     }
 
+    private static void RemoveNameplateField(
+        INamePlateUpdateContext context,
+        INamePlateUpdateHandler plate,
+        NamePlateStringField field)
+    {
+        // Preserve the marker Dalamud's nameplate parts use to leave removed fields empty.
+        var data = (StringArrayData*)context.StringArrayDataAddress;
+        data->StringArray[plate.ArrayIndex + (int)field] = (byte*)RemovedNameplateField.Value;
+    }
+
+    private static void SetNameplateField(
+        INamePlateUpdateContext context,
+        INamePlateUpdateHandler plate,
+        NamePlateStringField field,
+        ReadOnlySpan<byte> text)
+    {
+        var value = new Utf8String();
+        try
+        {
+            value.SetString(text);
+            // SetValueUtf8 has its own native entry point; the raw SetValue signature can fail to resolve.
+            var data = (StringArrayData*)context.StringArrayDataAddress;
+            data->SetValueUtf8(plate.ArrayIndex + (int)field, &value, managed: true, suppressUpdates: true);
+        }
+        finally
+        {
+            value.Dtor();
+        }
+    }
+
     private void RestoreCompanionNameplate(INamePlateUpdateContext context, IReadOnlyList<INamePlateUpdateHandler> plates)
     {
         if (modifiedNameplate is not { } original)
@@ -902,9 +950,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         // Restore the game's input strings after the addon has drawn the nameplate.
         modifiedNameplate = null;
         if (original.Name is { } name)
-            original.Plate.SetField(NamePlateStringField.Name, name);
+            SetNameplateField(context, original.Plate, NamePlateStringField.Name, name);
         if (original.Title is { } title)
-            original.Plate.SetField(NamePlateStringField.Title, title);
+            SetNameplateField(context, original.Plate, NamePlateStringField.Title, title);
     }
 
     private void UpdateCompanionTravel(TargetScanResult scan, bool isGPosing)
@@ -1003,7 +1051,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (!ClientState.IsGPosing)
         {
             if (wasGPosing)
+            {
+                gposeCameraGaze?.End();
                 Log.Information("GPose exited; released GPose-only Companion representation tracking.");
+            }
 
             wasGPosing = false;
             gposeRepresentation = null;
