@@ -24,6 +24,8 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool UseMinionFootsteps { get; set; } = true;
 
+    public bool UseNpcIdleMotion { get; set; } = true;
+
     public bool HideMinionOwnerName { get; set; }
 
     public bool UseNpcNameOnMinionNameplate { get; set; }

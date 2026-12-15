@@ -1,12 +1,13 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Windowing;
 using MinionMirage.Localization;
 using System.Numerics;
 
 namespace MinionMirage;
 
-public sealed class ConfigWindow : Window, IDisposable
+public sealed partial class ConfigWindow : Window, IDisposable
 {
     private static readonly Vector2 CardIconSize = new(48.0f, 48.0f);
     private static readonly Vector2 ListIconSize = new(36.0f, 36.0f);
@@ -18,14 +19,21 @@ public sealed class ConfigWindow : Window, IDisposable
     private static readonly Vector4 EnabledText = new(0.31f, 0.91f, 0.67f, 1.0f);
 
     private readonly Plugin plugin;
+    private readonly IFontHandle settingsFont;
+    private readonly IFontHandle settingsNoteFont;
     private string searchText = string.Empty;
     private MappingFilter selectedFilter = MappingFilter.All;
     private MappingView selectedView = MappingView.Cards;
 
-    public ConfigWindow(Plugin plugin)
+    public ConfigWindow(Plugin plugin, IUiBuilder uiBuilder)
         : base($"{Plugin.DisplayName} v{Plugin.DisplayVersion}###MinionMirageConfig")
     {
         this.plugin = plugin;
+        var fontAtlas = uiBuilder.FontAtlas;
+        settingsFont = fontAtlas.NewDelegateFontHandle(step =>
+            step.OnPreBuild(fonts => BuildSettingsFont(fonts, uiBuilder.DefaultFontSpec.SizePx)));
+        settingsNoteFont = fontAtlas.NewDelegateFontHandle(step =>
+            step.OnPreBuild(fonts => BuildSettingsFont(fonts, MathF.Round(uiBuilder.DefaultFontSpec.SizePx * 0.86f))));
         Flags |= ImGuiWindowFlags.MenuBar;
         SizeConstraints = new WindowSizeConstraints
         {
@@ -36,11 +44,18 @@ public sealed class ConfigWindow : Window, IDisposable
 
     public void Dispose()
     {
+        settingsNoteFont.Dispose();
+        settingsFont.Dispose();
     }
 
     public override void Draw()
     {
         DrawMenuBar();
+        if (showSettings)
+        {
+            DrawSettingsPage();
+            return;
+        }
 
         var mappings = PrototypeContract.DisplayMappings
             .OrderBy(plugin.GetCompanionOrder)
@@ -68,93 +83,6 @@ public sealed class ConfigWindow : Window, IDisposable
             DrawCards(mappings);
         else
             DrawList(mappings);
-    }
-
-    private void DrawMenuBar()
-    {
-        if (!ImGui.BeginMenuBar())
-            return;
-
-        if (ImGui.BeginMenu($"{plugin.Localizer.Get(UiTextKey.Settings)}###settings-menu"))
-        {
-            if (ImGui.BeginMenu($"{plugin.Localizer.Get(UiTextKey.UiLanguage)}###language-menu"))
-            {
-                var current = plugin.Configuration.UiLanguage;
-                foreach (var language in Enum.GetValues<UiLanguage>())
-                {
-                    if (ImGui.MenuItem(
-                            $"{plugin.Localizer.GetLanguageName(language)}###ui-language-{language}",
-                            string.Empty,
-                            current == language))
-                    {
-                        plugin.SetUiLanguage(language);
-                    }
-                }
-
-                ImGui.EndMenu();
-            }
-
-            if (ImGui.BeginMenu($"{plugin.Localizer.Get(UiTextKey.FootstepSound)}###footstep-menu"))
-            {
-                var useMinion = plugin.Configuration.UseMinionFootsteps;
-                if (ImGui.MenuItem(plugin.Localizer.Get(UiTextKey.MinionFootsteps), string.Empty, useMinion))
-                    plugin.SetUseMinionFootsteps(true);
-                if (ImGui.MenuItem(plugin.Localizer.Get(UiTextKey.NpcFootsteps), string.Empty, !useMinion))
-                    plugin.SetUseMinionFootsteps(false);
-                ImGui.EndMenu();
-            }
-
-            var hideOwnerName = plugin.Configuration.HideMinionOwnerName;
-            if (ImGui.MenuItem(
-                    $"{plugin.Localizer.Get(UiTextKey.HideMinionOwnerName)}###hide-minion-owner-name",
-                    string.Empty,
-                    hideOwnerName))
-                plugin.SetHideMinionOwnerName(!hideOwnerName);
-
-            var useNpcName = plugin.Configuration.UseNpcNameOnMinionNameplate;
-            if (ImGui.MenuItem(
-                    $"{plugin.Localizer.Get(UiTextKey.UseNpcNameOnMinionNameplate)}###use-npc-name-on-minion-nameplate",
-                    string.Empty,
-                    useNpcName))
-                plugin.SetUseNpcNameOnMinionNameplate(!useNpcName);
-
-            var showMinionsInRestrictedAreas = plugin.Configuration.ExperimentalEnableNormalCompanionSummon;
-            if (ImGui.MenuItem(
-                    $"{plugin.Localizer.Get(UiTextKey.ShowMinionsInRestrictedAreas)}###show-minions-in-restricted-areas",
-                    string.Empty,
-                    showMinionsInRestrictedAreas))
-                plugin.SetShowMinionsInRestrictedAreas(!showMinionsInRestrictedAreas);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(plugin.Localizer.Get(UiTextKey.ShowMinionsInRestrictedAreasHelp));
-
-            var showDuringCutscenes = plugin.Configuration.ShowMinionsDuringCutscenes;
-            if (ImGui.MenuItem(
-                    $"{plugin.Localizer.Get(UiTextKey.ShowMinionsDuringCutscenes)}###show-minions-during-cutscenes",
-                    string.Empty,
-                    showDuringCutscenes))
-                plugin.SetShowMinionsDuringCutscenes(!showDuringCutscenes);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(plugin.Localizer.Get(UiTextKey.MinionContextVisibilityHelp));
-
-            var showDuringBattleContent = plugin.Configuration.ShowMinionsDuringBattleContent;
-            if (ImGui.MenuItem(
-                    $"{plugin.Localizer.Get(UiTextKey.ShowMinionsDuringBattleContent)}###show-minions-during-battle-content",
-                    string.Empty,
-                    showDuringBattleContent))
-                plugin.SetShowMinionsDuringBattleContent(!showDuringBattleContent);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(plugin.Localizer.Get(UiTextKey.MinionContextVisibilityHelp));
-
-            if (!plugin.IsContextVisibilityAvailable)
-                ImGui.TextDisabled(plugin.Localizer.Get(UiTextKey.MinionContextVisibilityUnavailable));
-
-            ImGui.EndMenu();
-        }
-
-        if (ImGui.MenuItem($"{plugin.Localizer.Get(UiTextKey.ReleaseNotes)}###release-notes-menu"))
-            plugin.OpenReleaseNotes();
-
-        ImGui.EndMenuBar();
     }
 
     private void DrawSearch(int activeCount)

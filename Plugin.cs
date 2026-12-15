@@ -24,6 +24,7 @@ using CompanionSheet = Lumina.Excel.Sheets.Companion;
 using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using InstanceContent = Lumina.Excel.Sheets.InstanceContent;
 using InstanceContentType = FFXIVClientStructs.FFXIV.Client.Game.InstanceContent.InstanceContentType;
+using NativeCompanion = FFXIVClientStructs.FFXIV.Client.Game.Character.Companion;
 using NativeVisibilityFlags = FFXIVClientStructs.FFXIV.Client.Game.Object.VisibilityFlags;
 using TerritoryIntendedUse = FFXIVClientStructs.FFXIV.Client.Enums.TerritoryIntendedUse;
 using TerritoryType = Lumina.Excel.Sheets.TerritoryType;
@@ -69,6 +70,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly Hook<UseActionDelegate>? useActionHook;
     private readonly Hook<SetDrawTransparencyDelegate>? setDrawTransparencyHook;
     private readonly GPoseCameraGaze? gposeCameraGaze;
+    private readonly CompanionStandingPoses? standingPoses;
     private readonly ConfigWindow configWindow;
     private readonly ReleaseNotesWindow releaseNotesWindow;
     private readonly WindowSystem windowSystem = new("MinionMirage");
@@ -76,6 +78,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly NativeCompanionSelection nativeCompanionSelection = new();
     private AcceptedCompanionAction? acceptedCompanionAction;
     private TrackedActor? tracked;
+    private (ActorIdentity Identity, nint Actor, nint Draw)? standingPoseActor;
     private FailedActorState? failedActor;
     private GPoseRepresentationState? gposeRepresentation;
     private HiddenCompanionDraws? hiddenCompanionDraws;
@@ -123,7 +126,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (configurationChanged)
             SaveConfiguration();
         Localizer = new Localizer(Configuration, ClientState);
-        configWindow = new ConfigWindow(this);
+        configWindow = new ConfigWindow(this, pluginInterface.UiBuilder);
         releaseNotesWindow = new ReleaseNotesWindow(Localizer);
         windowSystem.AddWindow(configWindow);
         windowSystem.AddWindow(releaseNotesWindow);
@@ -234,6 +237,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
         }
         gposeCameraGaze = GPoseCameraGaze.Create(SigScanner, Log);
+        standingPoses = CompanionStandingPoses.Create(DataManager, SigScanner, Log);
         CommandManager.AddHandler(
             ConfigCommand,
             new CommandInfo(OnConfigCommand)
@@ -259,6 +263,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         disposed = true;
         minionFootsteps.Dispose();
         Framework.Update -= OnFrameworkUpdate;
+        ReleaseStandingPose();
         gposeCameraGaze?.End(ClientState.IsGPosing ? (Character*)(GetLocalGPoseCompanion()?.Address ?? 0) : null);
         SetCompanionNameplateTarget(null);
         Volatile.Write(ref hiddenCompanionDraws, null);
@@ -312,6 +317,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
 
         Configuration.UseMinionFootsteps = enabled;
+        SaveConfiguration();
+    }
+
+    internal void SetUseNpcIdleMotion(bool enabled)
+    {
+        Configuration.UseNpcIdleMotion = enabled;
         SaveConfiguration();
     }
 
@@ -621,6 +632,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
 
             hiddenNameplate = UpdateCompanionVisibility(lastScan.OwnedCompanion?.Actor, isGPosing);
+            UpdateStandingPose(lastScan.OwnedCompanion?.Actor, isGPosing, hiddenNameplate is not null);
         }
         catch (Exception exception)
         {
@@ -639,6 +651,54 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         SetCompanionNameplateTarget(hiddenNameplate ?? GetCompanionNameplateTarget());
+    }
+
+    private void UpdateStandingPose(IGameObject? owned, bool isGPosing, bool hidden)
+    {
+        if (standingPoses is null)
+            return;
+
+        var paused = !Configuration.UseNpcIdleMotion || isGPosing
+            || ConditionState[ConditionFlag.BetweenAreas] || ConditionState[ConditionFlag.BetweenAreas51]
+            || ConditionState[ConditionFlag.WatchingCutscene] || ConditionState[ConditionFlag.WatchingCutscene78];
+        if (paused || hidden || tracked is not { Stage: ApplyStage.Redrawn } state
+            || owned is null || !state.Identity.Matches(owned) || !owned.IsValid()
+            || ObjectTable.LocalPlayer is not { } player)
+        {
+            ReleaseStandingPose();
+            return;
+        }
+
+        var actor = (NativeCompanion*)owned.Address;
+        var draw = actor == null ? null : actor->GetCharacterBase();
+        if (draw == null || draw->Skeleton == null || (nint)draw != state.AppliedDrawObject
+            || (actor->RenderFlags & NativeVisibilityFlags.Model) != 0)
+        {
+            ReleaseStandingPose();
+            return;
+        }
+
+        var identity = (state.Identity, owned.Address, (nint)draw);
+        if (standingPoseActor != identity)
+        {
+            ReleaseStandingPose();
+            standingPoseActor = identity;
+        }
+
+        standingPoses.Update(actor, draw, (uint)actor->ModelContainer.ModelCharaId, player.Position, Environment.TickCount64);
+    }
+
+    private void ReleaseStandingPose()
+    {
+        if (standingPoseActor is not { } old)
+            return;
+
+        var actor = TryResolve(old.Identity, out var current) && current.Address == old.Actor
+            ? (NativeCompanion*)current.Address : null;
+        var sameDraw = actor != null && (nint)actor->DrawObject == old.Draw ? actor->GetCharacterBase() : null;
+        standingPoses!.Reset(actor, sameDraw != null && sameDraw->Skeleton != null
+            && actor->SpawnState == CompanionSpawnState.Active);
+        standingPoseActor = null;
     }
 
     private void UpdateGPoseCameraGaze()
@@ -1330,6 +1390,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
+            ReleaseStandingPose();
             tracked = previous with
             {
                 Mapping = mapping,
@@ -1627,6 +1688,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (state is null)
             return;
 
+        ReleaseStandingPose();
         failedActor = new FailedActorState(state.Identity, state.Mapping);
         tracked = null;
     }
@@ -2163,6 +2225,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private bool TryRestoreTrackedAppearance(IGameObject actor, TrackedActor state)
     {
+        ReleaseStandingPose();
         var keepHidden = !ObserveTravelCompanion((GameObject*)actor.Address).DrawEnabled
             && !OwnsHiddenCompanionDraw(state)
             && IsCompanionDisplayRestricted(actor.BaseId);

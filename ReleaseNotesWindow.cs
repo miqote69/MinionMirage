@@ -27,6 +27,15 @@ internal sealed class ReleaseNotesWindow : Window
 
     public override void Draw()
     {
+        ImGui.TextUnformatted("0.1.0-beta.14");
+        ImGui.Separator();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesIdlePoses));
+        ImGui.Spacing();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesIdleSetting));
+        ImGui.Spacing();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesSettingsLayout));
+        ImGui.Spacing();
+        ImGui.Spacing();
         ImGui.TextUnformatted("0.1.0-beta.13");
         ImGui.Separator();
         ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesRestrictedAreaDisplay));
@@ -36,8 +45,11 @@ internal sealed class ReleaseNotesWindow : Window
         ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesNameplateSettings));
         ImGui.Spacing();
         ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesGPoseGaze));
-        ImGui.Spacing();
-        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesSummonFade));
+        if (localizer.EffectiveLanguage != UiLanguage.Japanese)
+        {
+            ImGui.Spacing();
+            ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesSummonFade));
+        }
         ImGui.Spacing();
         ImGui.Spacing();
         ImGui.TextUnformatted("0.1.0-beta.12");
