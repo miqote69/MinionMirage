@@ -27,6 +27,16 @@ internal sealed class ReleaseNotesWindow : Window
 
     public override void Draw()
     {
+        ImGui.TextUnformatted("0.1.0-beta.16");
+        ImGui.Separator();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesBeta15Entry));
+        ImGui.Spacing();
+        ImGui.Spacing();
+        ImGui.TextUnformatted("0.1.0-beta.15");
+        ImGui.Separator();
+        ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesBuildProcess));
+        ImGui.Spacing();
+        ImGui.Spacing();
         ImGui.TextUnformatted("0.1.0-beta.14");
         ImGui.Separator();
         ImGui.TextWrapped(localizer.Get(UiTextKey.ReleaseNotesIdlePoses));

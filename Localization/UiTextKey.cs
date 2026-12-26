@@ -62,4 +62,6 @@ public enum UiTextKey
     ReleaseNotesIdlePoses,
     ReleaseNotesIdleSetting,
     ReleaseNotesSettingsLayout,
+    ReleaseNotesBuildProcess,
+    ReleaseNotesBeta15Entry,
 }
